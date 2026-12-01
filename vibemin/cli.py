@@ -9,7 +9,7 @@ from pathlib import Path
 
 from vibemin import __version__
 from vibemin.git import GitError
-from vibemin.reducer import Attempt, VerificationError, minimize
+from vibemin.reducer import Attempt, VerificationError, minimize, rewrite
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -118,6 +118,23 @@ def _parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="find the minimum but do not change the checkout"
     )
     parser.add_argument("--verbose", action="store_true", help="show failed-command output")
+    parser.add_argument(
+        "--subtract",
+        action="store_true",
+        help="remove lines from the current diff instead of rewriting it from the baseline",
+    )
+    parser.add_argument(
+        "--rewrite",
+        metavar="COMMAND",
+        help="command that writes the feature in a baseline worktree (default: Claude Code)",
+    )
+    parser.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="COMMAND",
+        help="command that fails on the baseline and passes with the feature; repeatable",
+    )
     return parser
 
 
@@ -140,9 +157,29 @@ def _raise_interrupt(signum: int, frame: object) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if not args.subtract and (
+        args.paths or args.preserve_output or args.test_strength_check or args.dependency_check
+    ):
+        parser.error(
+            "paths, --preserve-output, --test-strength-check and --dependency-check "
+            "require --subtract"
+        )
     signal.signal(signal.SIGTERM, _raise_interrupt)
     try:
+        if not args.subtract:
+            kept, message = rewrite(
+                args.check + args.security_check + args.final_check,
+                args.accept,
+                base=args.base or "HEAD",
+                feature_base=args.feature_base,
+                command=args.rewrite,
+                timeout=args.timeout,
+                keep=not args.dry_run,
+            )
+            print(message)
+            return 0 if kept else 1
         result = minimize(
             args.check,
             base=args.base or "HEAD",

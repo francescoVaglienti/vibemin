@@ -12,7 +12,8 @@
 
 **Test-guided minimization for AI-generated Git diffs.**
 
-Vibemin removes code your checks cannot justify—and keeps the patch that survives.
+Vibemin has a coding agent write the feature again from the baseline as the smallest patch
+that passes your checks, and keeps it when it is smaller than what you had.
 
 It works with Claude Code, Codex, GitHub Copilot, Gemini CLI, or without an agent.
 
@@ -22,14 +23,28 @@ It works with Claude Code, Codex, GitHub Copilot, Gemini CLI, or without an agen
 
 ---
 
-AI coding tools are very good at adding code. They are terrible at taking it back out.
-Vibemin treats the diff as a search space and your checks as the contract. It keeps removing
-parts of the change until removing anything else would make a check fail.
+AI coding tools are very good at adding code. They are terrible at taking it back out, and
+deleting lines cannot shrink a design that was too large from the start. So Vibemin does two
+things, with your checks as the contract:
+
+1. **Rewrite (the default).** An agent re-derives the feature in a clean worktree at the
+   baseline. The result is kept as a Git ref when every check passes and it is smaller.
+2. **Subtract (`--subtract`).** Delta debugging removes parts of the existing diff until
+   removing anything else would make a check fail.
 
 > The checks are the contract. The diff is negotiable.
 
 ```console
 $ vibemin --feature-base origin/main \
+    --accept "python probe.py" \
+    --check "pytest -q" \
+    --check "ruff check ."
+
+Rewrite passes with 28 diff units instead of 796; kept as refs/vibemin/rewrite.
+```
+
+```console
+$ vibemin --subtract --feature-base origin/main \
     --check "pytest -q" \
     --check "ruff check ."
 
@@ -40,8 +55,15 @@ $ vibemin --feature-base origin/main \
 Removed 2,224 of 11,844 diff units in 149 checks; 9,620 remain.
 ```
 
-Everything runs locally in a disposable Git worktree. Your code is not sent anywhere. The
-real checkout is updated once, after the final result has passed every check you supplied.
+Checks run locally in disposable Git worktrees. A rewrite never changes your checkout.
+Subtraction updates it once, after the final result has passed every check you supplied.
+Subtraction sends your code nowhere. A rewrite gives the baseline to the agent you choose
+(Claude Code unless you pass `--rewrite`), and that agent sends code to its provider.
+
+A rewrite keeps only what something states: a behaviour survives when an `--accept` or
+`--check` command tests it or the feature's own documentation describes it. Everything else
+is treated as unnecessary. See
+[Re-derive a feature](#re-derive-a-feature-that-is-too-large-to-subtract-from).
 
 ## Quick start
 
@@ -107,14 +129,14 @@ Executables for macOS, Linux and Windows are available on the
 
 ### Choose what to reduce
 
-Vibemin removes lines from the difference between the current checkout and a baseline. The
-baseline decides what is in scope:
+Vibemin works on the difference between the current checkout and a baseline. The baseline
+decides what is in scope, for a rewrite and for subtraction alike:
 
 | Goal | Baseline | Command |
 | --- | --- | --- |
-| Current uncommitted work | `HEAD` | `vibemin PATHS ...` |
-| An existing feature | Branch split from the target | `vibemin --feature-base origin/main ...` |
-| The whole codebase | A temporary empty commit | `vibemin --base "$EMPTY_BASE" ...` |
+| Current uncommitted work | `HEAD` | `vibemin --subtract PATHS ...` |
+| An existing feature | Branch split from the target | `vibemin --subtract --feature-base origin/main ...` |
+| The whole codebase | A temporary empty commit | `vibemin --subtract --base "$EMPTY_BASE" ...` |
 
 #### Reduce an existing feature
 
@@ -122,7 +144,7 @@ Run this from the feature branch. It includes every committed and uncommitted ch
 the branch split from `origin/main`:
 
 ```sh
-vibemin --feature-base origin/main --dry-run \
+vibemin --subtract --feature-base origin/main --dry-run \
   --check "npm test -- --run" \
   --check "npm run lint" \
   --check "npm run typecheck"
@@ -142,7 +164,7 @@ EMPTY_TREE=$(git hash-object -t tree /dev/null)
 EMPTY_BASE=$(git -c user.name=Vibemin -c user.email=vibemin@localhost \
   commit-tree "$EMPTY_TREE" -m "Empty Vibemin baseline")
 
-vibemin --base "$EMPTY_BASE" --dry-run \
+vibemin --subtract --base "$EMPTY_BASE" --dry-run \
   --check "pytest -q" \
   --check "ruff check ."
 ```
@@ -165,9 +187,22 @@ repository.
 | Visual output | Keep styles and assets fixed unless you supply a deterministic output check. |
 | Dependencies | Require a consistency check before manifests or lockfiles may change. |
 | Types and security | Require checks that can validate TypeScript and security sensitive changes. |
-| Local execution | Use no service, account, telemetry or runtime dependency. |
+| Local execution | Subtraction uses no service, account, telemetry or runtime dependency. A rewrite uses the agent CLI you choose. |
 
 ## How it works
+
+A rewrite, the default:
+
+1. Count the diff units of the current change against the baseline.
+2. In a clean worktree at the baseline, run every `--accept` command. Each must fail there,
+   otherwise it does not test the feature and Vibemin stops.
+3. Run the agent in that worktree, with the feature's documentation diff as its specification,
+   and commit what it wrote.
+4. In a second clean worktree at that commit, run every check and acceptance command.
+5. Keep the commit as `refs/vibemin/rewrite` when everything passes and it has fewer diff
+   units. The checkout is not changed.
+
+Subtraction, with `--subtract`:
 
 1. Read the diff:
    Inserted and deleted lines become units that Vibemin can try to remove.
@@ -215,13 +250,56 @@ that only thread an object around, fail fast on required configuration and strip
 restate names. The agent skill in `integrations/skills/vibemin/SKILL.md` lists these steps, so an
 agent does them first and Vibemin then minimizes what is left.
 
+### Re-derive a feature that is too large to subtract from
+
+Subtraction cannot shrink a design that was too large from the start, so the rewrite is what
+Vibemin does unless you pass `--subtract`. It runs a coding agent in a clean worktree at the
+baseline, commits what it wrote and verifies that commit in a second clean worktree.
+
+```sh
+vibemin --feature-base origin/main \
+  --accept "<command that states the requirement>" \
+  --check "pytest -q" --check "ruff check ."
+```
+
+The default agent is Claude Code (`claude -p`, edits accepted, with the Read, Edit, Write,
+Grep, Glob and Bash tools). Its built-in prompt lists your `--accept` and `--check` commands
+and tells the agent to write the smallest patch: first list the places the change must touch
+and the single line at each, then make exactly those changes; use what the repository's
+frameworks and libraries already provide; give a reason for any new module, helper, dependency
+or generic mechanism; add no tests and no comments; do not commit. Pass
+`--rewrite "<command>"` to use another agent or a script, and raise `--timeout` when the agent
+needs more than 300 seconds.
+
+The Markdown files a feature changes are its specification. Vibemin writes that documentation
+diff to a file, names it in the `VIBEMIN_SPEC` environment variable of the rewrite command, and
+the built-in prompt tells the agent to apply it unchanged and implement everything it states.
+A behaviour that no `--accept` command checks survives a rewrite only when the documentation
+states it.
+
+Every command Vibemin starts gets no standard input, so an agent CLI that waits for input
+cannot hang the run. `--security-check` and `--final-check` commands run on the rewrite
+together with `--check`. `--preserve-output`, `--test-strength-check` and `--dependency-check`
+compare against the current diff and are refused without `--subtract`, as are paths.
+
+When every `--check` and `--accept` command passes and the rewrite has fewer diff units than
+the current diff, it is kept as `refs/vibemin/rewrite`. Your checkout is never changed. With
+`--dry-run` the rewrite is verified and reported, and no ref is written. Start
+a branch from it with `git switch -c small refs/vibemin/rewrite`, then run the normal
+subtraction on that branch.
+
+Each `--accept` command must fail on the baseline, otherwise Vibemin stops. Write it from the
+requirement, not from the feature's own tests, and keep it outside the repository so the
+rewrite command cannot edit it. `--check` commands run on the baseline plus the rewrite, where
+the oversized feature's own tests do not exist.
+
 ### Reduce current uncommitted changes
 
 Without `--base` or `--feature-base`, Vibemin compares the working tree with `HEAD`. Path
 arguments limit that uncommitted diff to the files or directories you name:
 
 ```sh
-vibemin src/new-feature \
+vibemin --subtract src/new-feature \
   --check "npm test -- --run tests/new-feature.test.ts" \
   --check "npm run lint"
 ```
@@ -232,7 +310,7 @@ Combine path arguments with `--feature-base` when only part of an existing featu
 reduced. Other feature files remain available to the checks as fixed context:
 
 ```sh
-vibemin src/new-feature --feature-base origin/main \
+vibemin --subtract src/new-feature --feature-base origin/main \
   --check "pytest -q" \
   --final-check "pytest -q tests/integration"
 ```
@@ -242,7 +320,7 @@ vibemin src/new-feature --feature-base origin/main \
 If you simplify test bodies, preserve the collected test inventory:
 
 ```sh
-vibemin tests --reduce-tests \
+vibemin --subtract tests --reduce-tests \
   --check "pytest -q" \
   --preserve-output "pytest --collect-only -q | sed '/collected in/d'"
 ```
@@ -251,7 +329,7 @@ If you intentionally merge overlapping cases, the collection output has to chang
 the mutation score or killed mutant set instead:
 
 ```sh
-vibemin tests --reduce-tests \
+vibemin --subtract tests --reduce-tests \
   --check "pytest -q" \
   --test-strength-check "./scripts/check-mutation-baseline"
 ```
@@ -261,7 +339,7 @@ Coverage by itself does not protect assertion strength.
 ### Preserve rendered output
 
 ```sh
-vibemin web/src --allow-visual-changes \
+vibemin --subtract web/src --allow-visual-changes \
   --check "npm run build" \
   --preserve-output "./scripts/render-reference-screenshot --hash"
 ```
@@ -273,7 +351,7 @@ schemas, generated interfaces and CLI snapshots.
 ### Validate dependency changes
 
 ```sh
-vibemin pyproject.toml uv.lock --allow-dependency-changes \
+vibemin --subtract pyproject.toml uv.lock --allow-dependency-changes \
   --check "pytest -q" \
   --dependency-check "uv lock --check"
 ```
@@ -281,7 +359,7 @@ vibemin pyproject.toml uv.lock --allow-dependency-changes \
 ### Preview without applying
 
 ```sh
-vibemin --dry-run \
+vibemin --subtract --dry-run \
   --check "pytest -q" \
   --check "ruff check ."
 ```
@@ -291,6 +369,9 @@ vibemin --dry-run \
 | Option | Purpose |
 | --- | --- |
 | `-c, --check COMMAND` | Add a fast check that does not change files. Repeatable and required. |
+| `--accept COMMAND` | State the requirement for a rewrite. Must fail on the baseline. Repeatable, required unless `--subtract`. |
+| `--rewrite COMMAND` | Use this command instead of Claude Code to write the feature again. |
+| `--subtract` | Remove lines from the existing diff instead of rewriting. |
 | `-p, --preserve-output COMMAND` | Preserve deterministic command output exactly. |
 | `--final-check COMMAND` | Run an expensive clean install or broad check on the winner. |
 | `--feature-base REF` | Include the entire feature since the merge base of `HEAD` and `REF`. |
@@ -298,7 +379,7 @@ vibemin --dry-run \
 | `--max-attempts N` | Limit candidate checks. The default is 500. |
 | `--timeout SECONDS` | Limit each command. The default is 300 seconds. |
 | `--time-budget SECONDS` | Stop searching after this long and keep the best verified candidate. |
-| `--dry-run` | Find the result without changing the checkout. |
+| `--dry-run` | Find the result without changing the checkout or writing the rewrite ref. |
 | `--verbose` | Show output from failed candidate checks. |
 
 Run `vibemin --help` for the complete command reference.
@@ -311,6 +392,9 @@ Run `vibemin --help` for the complete command reference.
 4. Checks must run from the temporary worktree root and must not change files.
 5. Untracked files are included when Git does not ignore them. Files outside the selected paths stay available as fixed context.
 6. Binary files and empty file changes are reduced as single units.
+7. A rewrite needs at least one `--accept` command and an agent CLI on `PATH` (`claude` by default).
+8. Size is counted in added plus removed lines, so a rewrite that deletes less dead code can count as smaller. Read what it left in place.
+9. A rewrite drops every behaviour that no check tests and no documentation states. Write the acceptance command from the requirement before you run it.
 
 Review the final diff. Vibemin can only prove what the supplied checks prove.
 
@@ -377,7 +461,7 @@ cd vibemin
 Standalone use has no model or agent involved. Supply the checks on the command line:
 
 ```sh
-vibemin --check "pytest -q" --check "ruff check ."
+vibemin --subtract --check "pytest -q" --check "ruff check ."
 ```
 
 ## Development

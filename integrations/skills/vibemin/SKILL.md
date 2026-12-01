@@ -28,14 +28,14 @@ for compressed syntax or line count alone.
 6. Preview, review, then apply:
 
 ```sh
-vibemin src/changed_area \
+vibemin --subtract src/changed_area \
   --dry-run \
   --check "<focused test>" \
   --check "<lint/format/strict type check>" \
   --security-check "<focused security check>" \
   --final-check "<lock consistency or clean-install check>"
 
-vibemin src/changed_area \
+vibemin --subtract src/changed_area \
   --check "<focused test>" \
   --check "<lint/format/strict type check>" \
   --security-check "<focused security check>" \
@@ -47,6 +47,34 @@ complete diff since the merge-base and leaves the result as working-tree changes
 before amending or squashing the feature.
 
 Never claim global minimality. Report the removed and retained diff units and the checks used.
+
+## Re-derive before you subtract
+
+`vibemin` deletes lines. It cannot turn a mechanism into the one line that should have been
+written. When a feature diff is far larger than its requirement, re-derive it first:
+
+1. From the requirement alone, list the places the change must touch, one line each, and the
+   single line that goes at each. Use what the framework and libraries already provide. A new
+   module, helper, dependency or generic mechanism needs a reason that list cannot meet.
+2. Write an acceptance command that states the requirement as something observable, such as a
+   header on a response or a property in an exported file. Do not derive it from the existing
+   implementation or its tests. It must fail on the baseline.
+3. Let a fresh agent, given only the requirement and step 1 as its instruction, write the
+   feature from the baseline, and let `vibemin` decide. Put the acceptance and check commands
+   in its prompt and tell it to run them before it finishes: a one-shot rewrite that breaks an
+   existing test is rejected.
+
+```sh
+vibemin --feature-base origin/main \
+  --accept "<acceptance command>" \
+  --check "<existing suite>" --check "<lint/format/strict type check>"
+```
+
+When every command passes and the rewrite has fewer diff units, it is kept as
+`refs/vibemin/rewrite` and the checkout stays as it was. Start a branch from that ref, read
+the diff, then run the normal reduction there. Keep the acceptance command outside the
+repository so the rewriting agent cannot edit it. `--check` commands must be valid at the
+baseline plus the rewrite, so do not point them at the oversized feature's own test files.
 
 ## Clean up structure first
 
@@ -93,7 +121,7 @@ When simplifying fixtures or bodies without merging cases, preserve deterministi
 output:
 
 ```sh
-vibemin tests/area \
+vibemin --subtract tests/area \
   --reduce-tests \
   --check "pytest -q tests/area" \
   --preserve-output "pytest --collect-only -q tests/area | sed '/collected in/d'"
@@ -105,7 +133,7 @@ Do not preserve collection output when test IDs are intentionally changing. Requ
 killed-mutant set or an agreed mutation threshold instead:
 
 ```sh
-vibemin tests/area \
+vibemin --subtract tests/area \
   --reduce-tests \
   --check "pytest -q tests/area" \
   --test-strength-check "<command that verifies the mutation baseline>"

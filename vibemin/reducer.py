@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import os
+import shlex
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -14,6 +16,7 @@ from pathlib import Path
 from vibemin.git import (
     GitError,
     Worktree,
+    _run,
     assert_no_staged_changes,
     current_snapshot,
     find_root,
@@ -77,16 +80,16 @@ def _materialize(root: Path, changes: Iterable[FileChange], selected: set[int]) 
 
 
 def _run_checks(
-    root: Path, commands: tuple[str, ...], timeout: float
+    root: Path, commands: tuple[str, ...], timeout: float, **variables: str
 ) -> tuple[bool, str | None, str]:
-    environment = os.environ.copy()
-    environment["VIBEMIN_ROOT"] = str(root)
+    environment = {**os.environ, "VIBEMIN_ROOT": str(root), **variables}
     for command in commands:
         try:
             process = subprocess.run(
                 _shell_argv(command),
                 cwd=root,
                 env=environment,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -115,6 +118,7 @@ def _capture_preserved_outputs(
                 _shell_argv(command),
                 cwd=root,
                 env=environment,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -433,4 +437,87 @@ def minimize(
         changed_files=changed_files,
         protected_files=protected_files,
         stopped_early=stopped_early,
+    )
+
+
+REWRITE_PROMPT = """\
+You are in a clean checkout at the base of a feature. Implement the feature as the smallest \
+patch that makes the acceptance commands below exit 0.
+
+First list the places the change must touch, one line each, and the single line that goes at \
+each. Then make exactly those changes. Use what the frameworks and libraries already in the \
+repository provide. A new module, helper function, dependency or generic mechanism needs a \
+reason that list cannot meet. Add no tests and no comments. Do not commit and do not touch \
+anything outside this checkout.
+
+If the file named by the environment variable VIBEMIN_SPEC is not empty, it is the \
+documentation diff of the feature and its specification: apply it unchanged and implement \
+everything it states.
+
+Acceptance commands. You may read the files they run; do not modify them:
+{accepts}
+
+These commands must also exit 0. Run all of them before you finish and fix what they report:
+{checks}"""
+
+
+def rewrite(
+    commands: Iterable[str],
+    accepts: Iterable[str],
+    *,
+    root: Path | None = None,
+    base: str = "HEAD",
+    feature_base: str | None = None,
+    command: str | None = None,
+    timeout: float = 300,
+    keep: bool = True,
+) -> tuple[bool, str]:
+    checks = tuple(commands)
+    acceptance = tuple(accepts)
+    repo_root = find_root((root or Path.cwd()).resolve())
+    base_commit = (
+        resolve_feature_base(repo_root, feature_base)
+        if feature_base is not None
+        else resolve_base(repo_root, base)
+    )
+    original_units = len(load_changes(repo_root, base_commit, ())[1])
+    command = command or shlex.join(
+        [
+            "claude",
+            "-p",
+            REWRITE_PROMPT.format(accepts="\n".join(acceptance), checks="\n".join(checks)),
+            *("--permission-mode", "acceptEdits"),
+            *("--allowedTools", "Read,Edit,Write,Grep,Glob,Bash"),
+        ]
+    )
+    with Worktree(repo_root, base_commit) as sandbox, tempfile.TemporaryDirectory() as scratch:
+        for accept in acceptance:
+            if _run_checks(sandbox, (accept,), timeout)[0]:
+                raise ValueError(
+                    f"--accept passes on the baseline, so it does not test the feature: {accept}"
+                )
+        spec = Path(scratch, "spec.diff")
+        spec.write_bytes(_run(repo_root, "diff", base_commit, "--", "*.md").stdout)
+        passed, _command, output = _run_checks(sandbox, (command,), timeout, VIBEMIN_SPEC=str(spec))
+        if not passed:
+            raise VerificationError(f"the rewrite command failed\n{output}".rstrip())
+        _run(sandbox, "add", "--all")
+        _run(
+            sandbox,
+            *("-c", "user.name=Vibemin", "-c", "user.email=vibemin@localhost"),
+            *("commit", "--quiet", "--no-verify", "--allow-empty", "-m", "Vibemin rewrite"),
+        )
+        commit = resolve_base(sandbox, "HEAD")
+    with Worktree(repo_root, commit) as sandbox:
+        units = len(load_changes(sandbox, base_commit, ())[1])
+        passed, failed_command, output = _run_checks(sandbox, acceptance + checks, timeout)
+    if not passed:
+        return False, f"Rewrite rejected: failed: {failed_command}\n{output}".rstrip()
+    if units >= original_units:
+        return False, f"Rewrite rejected: {units} diff units, not fewer than {original_units}."
+    if keep:
+        _run(repo_root, "update-ref", "refs/vibemin/rewrite", commit)
+    return True, (
+        f"Rewrite passes with {units} diff units instead of {original_units}; "
+        "kept as refs/vibemin/rewrite."
     )
